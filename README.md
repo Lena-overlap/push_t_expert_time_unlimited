@@ -1,151 +1,95 @@
-# Push-T Forward Closed-Loop Expert + Visual ACT
+# 用 Panda 机械臂推 T、S、A、R
 
-本项目在 MuJoCo / robosuite 的 Panda 单臂环境中实现 T 形物体推动、专家示范采集、视觉模仿学习和闭环评估。专家控制器先执行分阶段控制，再根据实际物理反馈进行接触感知的前向闭环修正。不需要物理搜索树、状态回滚或缓存。
+机械臂在 MuJoCo 桌面上把字母推到绿色目标轮廓，并对齐朝向。四种字母共用同一套动作专家，各自提供几何形状、候选接触点和标定得到的推动响应。专家读取仿真位姿，执行真实接触，并记录可回放的动作示范。使用这些示范训练视觉策略的步骤见 [ACT 指南](act/README.md)。
 
-ACT 学习策略使用相机图像和机器人本体状态，预测未来一段七维 OSC 动作。训练使用专家轨迹；测试时只依赖当前图像和机器人状态，不调用专家控制器，不输入 T 块真值位姿或 IoU。
+## 动作专家的模块层级
 
-## 1. 环境
+图中大框包含各任务的子模块，箭头表示交接方向。旋转与平移各自管理一段任务，每段任务可以包含多次接触。
 
-在已经能够运行本项目专家生成器的 Python 环境中安装训练依赖。PyTorch 和 torchvision 应使用与本机 CUDA 或 CPU 匹配的版本；如果已经安装且可以正常导入，避免不必要的升级。
+![动作专家层级与交接图](docs/expert-flow.png)
 
-```bash
-python check_setup.py
-python -m pip install -r requirements-act.txt
-python -c "import torch, torchvision, h5py; print(torch.__version__, torch.cuda.is_available())"
-```
+### 离线标定模块
 
-如果使用 Linux 无显示器环境，可按原 MuJoCo 环境的配置选择 `MUJOCO_GL=egl`（GPU 渲染）或 `MUJOCO_GL=osmesa`（CPU 渲染，系统需安装相应库）。Windows / macOS 或已有正常录像的环境无需盲目修改。ACT 默认使用 CUDA（如果可用），否则使用 CPU。
+标定回答的是一个具体问题：**从字母外缘的这个点往里推，字母会往哪边走、转多少？** S、A、R 的首轮各选 12 个候选点，把物体在桌面上的绝对朝向分成 4 个 90° 区间，每个点在每个区间试 5 次，共 240 次。这里的朝向用于标定，与下文评测的“物体相对目标偏了多少度”是两个不同的量。
 
-## 2. 专家算法与任务定义
+每次探测先接近、下降并确认接触，再沿接触法向推动约 25 毫米，记录物体在自身坐标系中的位移、转角和机械臂的实际行程。未接触、无有效运动或受障碍干扰的记录保留作诊断。有效样本按接触点汇总，数据足够时再按朝向细分。规划平移时，用它估计推多远会产生多少位移和转角；规划独立旋转时，用它估计转过一定角度会带来多少漂移。
 
-- 20 Hz 控制频率；动作是 3 维 OSC 位置增量、3 维旋转增量和 1 维夹爪命令，均在 [-1,1] 范围内，不是关节目标。
-- 任务成功：T 块直立且在桌面上，轮廓 IoU ≥ 0.85。默认连续 10 步满足条件，末端高度 ≥ 0.895 m 后结束。
-- 默认 1000 步为防止死循环的保护上限，不是任务规定的完成时间。
-- 分阶段控制首先处理初始旋转与主要平移；不能继续时安全交接给前向闭环模块。后者根据当前位姿进行接触候选选择、最多四次接触的数学前瞻、单次真实执行与局部响应更新，直到成功或达到保护退出条件。
-- 专家只保存真实稳定成功的连续轨迹；失败保留诊断日志。接触模型的在线更新限于当前任务，不修改标定文件。
+| 字母 | 当前专家使用的标定来源 |
+|---|---|
+| T | 沿用原库模型。[旋转标定](config/contact_model.json)记录了 240 次探测和 4 个朝向区间；[平移响应](config/contact_response_model.json)来自原专家开发阶段的推动记录。 |
+| S | 首轮 240 次，另在 4 个外缘偏心点补测 74 次，用于补充旋转候选。[首轮](S/calibrate_s.py) · [旋转补测](S/calibrate_s_rotation.py) · [响应建模](S/t_aligned_adapter.py) |
+| A | 240 次中有 181 次有效，最终采用 11 个接触点。[标定](A/calibrate_a.py) · [响应建模](A/a_adapter.py) |
+| R | 240 次中有 186 次有效，最终采用 12 个接触点。[标定](R/calibrate_r.py) · [响应建模](R/r_adapter.py) |
 
-## 3. 采集视觉 ACT 数据（先小规模跑通）
+### 第一层 · 顶层调度模块
 
-在项目根目录执行。`--act-images` 在真实专家动作之间同步抓取两路原始 RGB 图像，**不是录制 MP4 后抽帧**。默认相机为 `birdview`、`agentview`，分辨率 224×224。它沿用原录像代码的图像上下翻转规则。图像按帧写入临时 HDF5，失败或正常异常退出会清理未完成文件。强制杀进程后可能残留 `.partial.hdf5`，这些文件不会被训练读取。
+开局角度误差达到 **15°** 时先旋转，否则直接进入分阶段平移。开局旋转完成并安全抬升后进入分阶段平移；开局旋转受阻且可以安全交接时，直接进入平移接触选择。平移提出独立修角请求时，顶层启动一次旋转会话，会话结束后返回平移。顶层同时管理任务成功、姿态失效、预算耗尽和无进展退出。[task_manager.py](expert_v3/task_manager.py)
 
-```bash
-# 先尝试12个0–90°场景，单进程验证相机、控制、数据格式
-python collect_expert.py --collect --per-bin 2 --act-images --workers 1 --no-video --output results/act_pilot
-```
+### 第二层 · 任务模块
 
-每条成功轨迹生成 `results/act_pilot/act_demos/*.hdf5` 和原 `demos/*.npz`。查看 `summary.csv` 中的 `success` 与 `act_path`。请确认图像画面含有机械臂、T 块、目标轮廓；如果相机名在你的 robosuite 安装中不同，使用 `--act-cameras` 指定实际相机名。采集与评估相机顺序、分辨率必须一致（评估直接读取 checkpoint 内的配置）。
+| 模块 | 包含关系 | 何时交接 |
+|---|---|---|
+| **旋转模块** | 包含旋转选点和旋转接触执行。Continuous 和 Arc 是两种模式。 | 单次接触结束后按实测位姿继续选点。误差降到约 2.5°，或尝试次数、候选、预算耗尽后，安全退离并报告结果。旋转越界时请求位置恢复。[rotation_task.py](expert_v3/rotation_task.py) |
+| **平移模块** | 包含分阶段平移、平移接触选择、平移接触执行和位置恢复。 | 分阶段平移耗尽、持续静止或反复取消时，在安全交接点进入接触选择。接触选择阶段通常自行循环，只有请求独立旋转时才把控制权交回顶层。[translation_task.py](expert_v3/translation_task.py) |
+| **位置恢复模块** | 属于平移模块，调用四接触前瞻向目标推动。 | 旋转期间位置越界时进入。至少执行一次恢复推动且回到边界内侧 10 毫米、距目标小于 75 毫米后，残余角度大于 2.5° 时请求恢复旋转，否则回到普通接触选择。[recovery.py](expert_v3/recovery.py) · [恢复流程](expert_v3/translation_task.py) |
 
-例如查看第一条示范文件的两幅初始帧（需要 Pillow，原环境已依赖）：
+### 第三层 · 选点、前瞻和接触执行
 
-```bash
-python -c "import glob,h5py; from PIL import Image; p=sorted(glob.glob('results/act_pilot/act_demos/*.hdf5'))[0]; f=h5py.File(p,'r'); [Image.fromarray(f['observations/images/'+c][0]).save(c+'.png') for c in f['observations/images']]; print(p,f['action'].shape,f['observations/qpos'].shape); f.close()"
-```
+| 模块 | 职责与触发 |
+|---|---|
+| **旋转选点模块** | 每次准备推转时，预测这一推的转角与漂移，并检查下一次换点空间。残余角度较小且物体仍离目标较远时，对预计扩大位置偏差的候选加罚。[rotation_lookahead.py](expert_v3/rotation_lookahead.py) |
+| **旋转接触执行模块** | 执行接近、下降、寻接触、推转、退离、抬升和复测，用实测运动更新旋转响应。[unified_rotation.py](expert_v3/unified_rotation.py) |
+| **分阶段平移模块** | 按轴向目标推动并修正小角度。如果当前轴已足够准，就取消这一推。中心距目标小于 **1 毫米**、整体仍未达标、至少两次取消期间位姿几乎没变时，安全抬升并保持一拍，再交给平移接触选择。[translation_controller.py](src/translation_controller.py) · [交接判据](expert_v3/translation_task.py) |
+| **平移接触选择模块** | 调用末端微调或四接触前瞻，也可请求独立旋转。对前瞻路线上第一推的预计位姿做检查，必要时缩短推程或换点。请求独立旋转需要剩余至少 80 步、误差大于 4.5° 且旋转候选未被屏蔽。误差大于 18° 时优先旋转；没有可用平移候选，或误差大于 6° 且连续两次无进展时，也可请求旋转。[contact_selection.py](expert_v3/contact_selection.py) |
+| **末端微调模块** | 属于平移接触选择。位置误差小于 5 毫米且角度误差小于 5° 时，比较 1–6 毫米的短推，找到预计能提高重合度的一推就执行。短推接近成功门槛时减速，达标后先沿接触法向卸力再抬升。[contact_selection.py](expert_v3/contact_selection.py) |
+| **四接触前瞻模块** | 由接触选择和位置恢复调用。预计最多四次接触，执行第一推后按真实位姿重新规划。[joint_lookahead.py](src/joint_lookahead.py) |
+| **平移接触执行模块** | 执行选出的推动并报告实测运动。接近失败后可高位换位置或尝试等效腕姿；推动中检测到明显漂移时提前退出。[forward_expert.py](src/forward_expert.py) |
 
-确认有至少 8 条成功轨迹后，运行一次小模型训练以验证完整链路（6 条训练、2 条验证，一轮训练，不代表已经学会）：
+### 公用模块
 
-```bash
-python train_act.py --data results/act_pilot/act_demos --split-file splits/pilot.json --train-count 6 --val-count 2 --epochs 1 --batch-size 2 --chunk 20 --hidden 128 --layers 2 --workers 0 --output checkpoints/pilot
-python evaluate_act.py --checkpoint checkpoints/pilot/best.pt --per-bin 2 --exec-steps 5 --video-count 2 --output results/act_pilot_eval
-```
+- **状态评估模块**提供位姿、任务结果和剩余预算。**安全交接判定模块**检查末端高度、接触是否结束以及是否还有待执行的平移计划。[state.py](expert_v3/state.py)
+- **响应记忆与记录模块**保存实测转角、位移和接触失败，供后续选点更新预测。[forward_expert.py](src/forward_expert.py) · [telemetry.py](expert_v3/telemetry.py)
 
-如果成功轨迹少于 8 条，增加采集场景或相应减小 pilot 的训练和验证数量。评估默认涵盖 0–180° 全角度的 12 个 15° 区间，每个区间 `--per-bin` 个场景，正负角度均衡；pilot 的 `--per-bin 2` 共 24 个测试场景。视频只对指定数量的代表性案例录制。
+### Continuous 和 Arc 怎样旋转？
 
-## 4. 正式采集和 20 / 50 条示范对照实验
+两者共用同一个旋转控制器：先选接触点，机械臂贴住字母边缘推动，让字母边走边转，并根据实测转角修正动作。**主要区别在于推到常规行程上限时，凭什么决定继续用这个接触点。** 下表的毫米数指机械臂末端在本次推动中走过的路程。
 
-```bash
-# 两批共120个尝试场景，注意尝试数量不等于成功数量
-python collect_expert.py --collect --per-bin 10 --act-images --workers 2 --no-video --output results/act_0_90
-python collect_expert.py --collect --wide-angles --per-bin 10 --act-images --workers 2 --no-video --output results/act_90_180
-```
+| 模式 | 开局何时用 | 在同一个接触点上怎样推 |
+|---|---|---|
+| **Continuous（连续推转）** | 初始角度误差约 15–60° | 通常推到 105 毫米就退开、复测并重新选点。如果本次接触开始时误差至少 45°，已经纠正至少 35°，只剩 2.5–15° 待修，且运动正常、预算充足，可以延长到最多 155 毫米，争取在这次接触内收尾。 |
+| **Arc（弧线推转）** | 初始角度误差大于约 60° | 推到 105 毫米且已向目标转过至少 25° 时，用刚测到的位移和转角预测剩余弧线。如果物体和末端的预测路径都在工作区内，预计行程和步数也足够，就保持接触继续推，行程上限放宽到 265 毫米。 |
 
-正式实验至少需要 60 条**成功**轨迹，才能留出 10 条验证数据并选取 50 条训练示范。不足时用新的 `--seed`、新的输出目录继续采集；不要重复使用相同 seed。初次建议 `--workers 1` 或 `2`，确认 offscreen 渲染与内存正常后再增加。同步图像采集会比状态采集慢，两个相机的磁盘需求也较大；建议先测实际单条文件大小。不要混合不同相机、分辨率或标定文件的示范。
+两种模式都会在达到角度目标、转错方向、停滞或漂移过大时结束当前推动。需要继续旋转时，控制器退开并重新选点。[旋转执行与续推条件](expert_v3/unified_rotation.py) · [旋转选点](expert_v3/rotation_lookahead.py)
 
-两组训练共用一个固定的 episode/seed 划分文件，20 条是 50 条训练数据的子集。训练归一化参数只用当前训练子集统计，不使用验证或测试数据。所有输入样本都保留所属 episode，避免相邻帧跨集合泄漏。
+## 测试范围与成功率
 
-```bash
-python train_act.py --data results/act_0_90/act_demos results/act_90_180/act_demos --split-file splits/main.json --train-count 20 --val-count 10 --epochs 100 --chunk 50 --output checkpoints/act20
-python train_act.py --data results/act_0_90/act_demos results/act_90_180/act_demos --split-file splits/main.json --train-count 50 --val-count 10 --epochs 100 --chunk 50 --output checkpoints/act50
-```
+每个字母跑 **52 场**，四个字母共 **208 场**。支撑这轮回归的基线成绩为 200/208，本版达到 **207/208（99.5%）**。原先成功的 200 场全部保住，7 场由失败变为成功。207 条成功轨迹均在独立环境中通过回放。
 
-默认 batch size 8，可用 `--batch-size 4` 或 `2` 降低显存占用。默认不下载预训练权重；`--pretrained` 可使用 ImageNet ResNet-18 权重（两组对照应保持一致）。100 epochs 只是起点，不保证收敛；根据 validation loss 与真实闭环成功率决定是否增加训练。相同 epochs 时 50 条数据的优化步数更多，应在实验报告中说明；如要比较相同优化步数，可按数据量调整 epochs 或 `--samples-per-episode`。
+| 字母 | 原固定场景 | 新增场景 | 合计 |
+|---|---:|---:|---:|
+| T | 28/28 | 24/24 | **52/52** |
+| S | 28/28 | 24/24 | **52/52** |
+| A | 27/28 | 24/24 | **51/52** |
+| R | 28/28 | 24/24 | **52/52** |
 
-## 5. ACT 闭环仿真评估
+- **原固定测试集（112 场）**　每字母覆盖 ±10°、±35°、±60°、±90°、±120°、±150°、±165°、±180°。10° 和 35° 每个方向各 1 个种子，其余每个方向各 2 个种子。
+- **新增测试集（96 场）**　每字母覆盖 ±5°、±10°、±14°、±16°、±35°、±59°、±61°、±90°、±120°、±150°、±165°、±179°，每个带符号角度使用 1 个独立于原固定测试集的种子。
 
-```bash
-python evaluate_act.py --checkpoint checkpoints/act20/best.pt --seed 40000 --per-bin 4 --exec-steps 10 --video-count 4 --output results/eval20
-python evaluate_act.py --checkpoint checkpoints/act50/best.pt --seed 40000 --per-bin 4 --exec-steps 10 --video-count 4 --output results/eval50
-```
+- **场景如何生成**　种子决定物体初始位置、目标位姿和 8 个桌面障碍物的位置。起点至目标的纵向距离采样为 105–150 毫米，另加 ±15 毫米的横向偏移。障碍物避开起点至目标的直线路径。重置完成后，只把物体的初始朝向设为指定偏差。每场以 20 Hz 控制，最多 2000 步。
+- **怎样算成功**　物体保持直立、位于桌面上，俯视轮廓与目标的交并比（IoU）≥ 0.85，连续满足 10 步，结束时机械臂末端高度 ≥ 0.895 米。S、A、R 还要求相对指定目标朝向的误差 ≤ 5°；T 沿用原任务的重合度判据。
+- **剩余失败**　原固定测试集的 A +120°（种子 `10208`）在连续无进展后退出，结束时角度差约 1.7°，位置差约 74.6 毫米。以上成功率来自这两批已知场景，其中部分种子的失败轨迹用于调试。
+- **逐场记录**　对照表包含两版成功状态和步数、动作及观测是否一致，以及独立回放结果。[场景与种子清单](expert_v3/results/guarded_contact_fixes_208/manifest.json) · [208 场对照](expert_v3/results/guarded_contact_fixes_208/comparison.csv) · [评测源码校验值](expert_v3/results/guarded_contact_fixes_208/source_hashes.json)
 
-两组使用相同的 48 个独立测试场景。评估程序禁止测试 seed 与训练/验证/预留数据 seed 重叠。也可使用 `--cases-file` 复用外部独立场景清单（`seed,angle_deg`）。每次模型根据当前相机帧及机器人状态预测 K 个动作，执行前 `--exec-steps` 个，再重新观察并预测。默认 K=50、实际执行 10 步。没有时间集成（temporal aggregation），采用滚动 action chunk 的方式闭环控制；可做执行长度对照，但应使用验证场景选参数，不要根据最终测试集调参。
+## 运行与复现
 
-策略只输入图像和机器人状态；目标位姿、IoU、upright、on_table 仅用于外部评估/终止，不作为策略特征。输出 `summary.csv` 和 `metrics.csv`，包括各 seed 与角度区间的持续成功率、最终/最佳 IoU、执行步数；`videos/` 保存选定策略的真实执行录像。成功判定与专家默认设置一致（连续 10 步 IoU ≥ 0.85、直立、在桌面上且末端抬升）。20/50 模型是独立训练，最终比较测试集成功率、平均最终 IoU 和成功轨迹步数。
-
-## 6. 数据格式
-
-每个成功 episode 保留原 NPZ 状态轨迹及可选 HDF5 视觉轨迹。HDF5 采用 ACT 常见目录结构，但为 Panda 的七维 OSC 动作及 T+1 状态格式设计，**不能不加适配直接交给原版 ALOHA ACT loader**。本项目提供相应 loader。
-
-```text
-episode.hdf5
-├── observations/
-│   ├── qpos                  (T+1, P) float32
-│   └── images/
-│       ├── birdview          (T+1, 224, 224, 3) uint8
-│       └── agentview         (T+1, 224, 224, 3) uint8
-├── action                    (T, 7) float32
-└── task/
-    ├── target_xy_yaw         (T+1, 3)
-    ├── iou                   (T+1,)
-    └── success               (T+1,)
-```
-
-`qpos` 为 7 个 Panda 关节角（由 robosuite 的 sin/cos 观测用 atan2 恢复至 [-π,π]）与夹爪关节位置拼接，通常 P=9，以实际夹爪维度为准。若环境直接提供关节角则使用相同的角度表示。图像无文字标注，RGB/HWC 存储，loader 转为 CHW。HDF5 属性中记录相机顺序、schema、控制频率、种子、初始角度、轨迹长度、稳定步数与标定哈希。
-
-时间对齐：`image[t], qpos[t] -> action[t]`，执行后得到 `image[t+1], qpos[t+1]`。T+1 末帧用于记录终点，不作为无标签训练样本。对于长度不足 K 的动作序列，loader 零填充归一化动作并生成 padding mask；Transformer 的后验编码器与 L1 loss 忽略 padding。原 `demos/*.npz` 包含 `obs/<key>`、`actions`、`stage`、`phase`、`success`、`iou`、目标与 metadata，仍可独立使用。已有的纯状态 NPZ 不会凭空获得真实相机图像，需要重新采集或另做经过一致性验证的重放采图（本项目未实现后者）。
-
-## 7. ACT 模型原理
-
-本项目是独立实现的 Panda/OSC 视觉 ACT 适配版，参考原始 ACT 的 action chunking、CVAE、Transformer、L1 + KL 训练目标与零潜变量推理。不是原 ALOHA 官方仓库的逐文件移植，也不包含原版所有功能（如时间集成）。
-
-1. ResNet-18 提取每个相机的空间特征；相机和空间位置编码区分视觉 token。
-2. 训练时，CVAE 后验编码器接收当前本体状态与未来专家动作 chunk，输出潜变量分布的均值、对数方差；重参数化后得到 z。Padding mask 隔离无效动作。
-3. Transformer 融合图像 token、当前机器人状态和 z，使用 K 个可学习查询输出 K×7 个归一化动作。
-4. 优化目标为有效动作上的平均 L1 误差 + β KL(q(z|state, action) || N(0,I))；默认 β=10。
-5. 验证和推理均不使用未来专家动作，令 z=0；评估时动作反归一化并限制在 OSC 的合法区间后真正执行。
-
-参考：
-- Zhao et al., *Learning Fine-Grained Bimanual Manipulation with Low-Cost Hardware*, 2023: https://tonyzhaozh.github.io/aloha/
-- ACT 官方算法代码：https://github.com/tonyzhaozh/act （参考 `detr/models/detr_vae.py` 与 `policy.py`）
-- robosuite：https://github.com/ARISE-Initiative/robosuite
-
-## 8. 项目入口与其他使用方法
-
-```text
-push_t_expert/
-├── collect_expert.py         # 专家数据采集入口
-├── check_setup.py            # 原环境检查
-├── train_act.py              # ACT 训练入口
-├── evaluate_act.py           # ACT 闭环评估入口
-├── requirements.txt
-├── requirements-act.txt
-├── README.md
-├── config/                   # 原两份标定参数
-├── act/
-│   ├── __init__.py
-│   ├── data.py                # 验证、划分、归一化、变长 chunk
-│   └── model.py               # 视觉 CVAE / Transformer
-└── src/                      # 原专家算法、环境、数据采集
-    └── vision_data.py        # 同步 RGB / HDF5 记录
-```
-
-不启用 `--act-images` 时，原有状态采集和典型 MP4 录像流程保持原样。例如：
+在仓库根目录、已安装项目依赖的 Python 环境中运行。输出目录使用新路径。
 
 ```bash
-python collect_expert.py --fresh --wide-angles --per-bin 4 --video --video-count 4
-python collect_expert.py --collect --per-bin 100 --workers 4 --no-video
+# 复现 S 的一个 −165° 场景
+python expert_v3/run_expert.py --shape S --seed 10218 --angle -165 --output results/example_S
+
+# 每个字母运行完整的 28 场测试
+python expert_v3/benchmark_full.py --shapes T S A R --workers 4 --output results/evaluation
 ```
 
-`--fresh` 标记评估候选；`--collect` 标记训练候选，训练 loader 只接受后者。原有 `--max-steps`、`--seed`、`--cases-file`、`--output`、`--plan-only` 等参数继续可用。MP4 使用单进程，视觉 HDF5 与多进程可结合，但应根据渲染资源测试。
-
-## 9. 验证范围
-
-原前向闭环专家在此前真实 90–180° 实验中成功 23/24（95.8%），但这是专家成绩，**不是 ACT 成绩**。本项目的新增视觉采集、模型与评估逻辑通过了合成数据记录/时间对齐/划分/padding 测试、CPU 反向传播、完整一轮训练保存和模拟环境闭环评估。当前开发环境未安装 MuJoCo / robosuite，故真实相机采集、CUDA 性能及真实 ACT 成功率仍需在原项目环境验证。此项目仅包含 Push-T 任务；课程必做的 Lift 环境、示范与 ACT 训练需单独完成。
+环境依赖见 [requirements.txt](requirements.txt)。单场运行入口是 [run_expert.py](expert_v3/run_expert.py)，批量评测与成功轨迹回放入口是 [benchmark_full.py](expert_v3/benchmark_full.py)。视觉示范采集、ACT 训练和闭环评估见 [ACT 指南](act/README.md)。
